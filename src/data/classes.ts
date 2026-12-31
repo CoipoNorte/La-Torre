@@ -7,8 +7,8 @@ export interface ClassDef {
 
 export const CLASSES: ClassDef[] = [
   {
-    id: 'caballero', name: 'Caballero', desc: 'Tanque defensivo. Primera línea duradera.',
-    lore: 'Viste armadura porque cree que lo protegerá. La torre le enseñará que nada protege.',
+    id: 'caballero', name: 'Escudero', desc: 'Escudo y espada. Primera línea duradera.',
+    lore: 'Un joven escudero que soñaba con ser caballero. La torre lo atrajo antes de que pudiera temerla.',
     stats: { hp: 120, mp: 30, atk: 12, def: 14, mag: 6, int: 6, spd: 7, lck: 6, mas: 0 },
     caps: { hp: 400, mp: 80, atk: 45, def: 60, mag: 25, int: 25, spd: 30, lck: 30 },
     affinity: ['paladin', 'guerrero'],
@@ -20,8 +20,8 @@ export const CLASSES: ClassDef[] = [
     ]
   },
   {
-    id: 'mago', name: 'Mago', desc: 'Daño mágico explosivo. Alto MAG y MP.',
-    lore: 'El conocimiento es poder. Aquí, el poder es corrupción.',
+    id: 'mago', name: 'Aprendiz de Hechicero', desc: 'Daño mágico explosivo. Alto MAG y MP.',
+    lore: 'Apenas conoce unos pocos conjuros. Para nosotros la magia es conocimiento; aquí, el conocimiento es corrupción.',
     stats: { hp: 80, mp: 80, atk: 6, def: 6, mag: 16, int: 15, spd: 10, lck: 8, mas: 0 },
     caps: { hp: 250, mp: 200, atk: 20, def: 25, mag: 65, int: 60, spd: 35, lck: 40 },
     affinity: ['brujo'],
@@ -33,8 +33,8 @@ export const CLASSES: ClassDef[] = [
     ]
   },
   {
-    id: 'picaro', name: 'Pícaro', desc: 'Velocidad, críticos y oportunismo.',
-    lore: 'Sobrevive con astucia. La astucia es otra palabra para cobardía útil.',
+    id: 'picaro', name: 'Joven Ratero', desc: 'Velocidad, críticos y oportunismo.',
+    lore: 'Sobrevivía robando en las calles de su ciudad. La torre le ofreció algo que robar más grande.',
     stats: { hp: 90, mp: 40, atk: 11, def: 8, mag: 7, int: 8, spd: 15, lck: 14, mas: 0 },
     caps: { hp: 300, mp: 100, atk: 40, def: 30, mag: 30, int: 35, spd: 60, lck: 55 },
     affinity: ['guerrero'],
