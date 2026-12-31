@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { CLASSES, type ClassDef } from './data/classes';
 import { ENEMIES, ENEMY_EMOJI, getEnemiesForFloor, getBossForFloor, scaleEnemy, type EnemyDef } from './data/enemies';
-import { WEAPONS, FOODS, POTIONS, CLASS_WEAPONS, getWeaponForFloor, getFoodForFloor, getPotionForFloor, getBeverageForFloor, type WeaponDef, type FoodDef, type PotionDef, type BeverageDef } from './data/items';
+import { WEAPONS, FOODS, POTIONS, CLASS_WEAPONS, getWeaponForFloor, getFoodForFloor, getPotionForFloor, getBeverageForFloor, getRelicForFloor, type WeaponDef, type FoodDef, type PotionDef, type BeverageDef, type RelicDef } from './data/items';
 import { getFloorText, COMBAT_INTROS, COMBAT_OUTROS, REST_TEXTS, OBSERVATION_TEXTS, MEDITATION_TEXTS, pick } from './data/narrative';
 import { FOUND_NOTES, WALL_INSCRIPTIONS } from './data/notes';
 import { ABILITIES, getAbilitiesForClass, getClassAbility, CLASS_ATTACKS } from './data/abilities';
@@ -33,6 +33,7 @@ interface RunState {
   skills: string[]; magics: string[];
   narrativePhase: number;
   level: number; exp: number; expToNext: number;
+  relics?: RelicDef[];
 }
 interface GlobalProfile {
   unlockedClasses: string[]; ascendedClasses: string[];
@@ -55,6 +56,15 @@ const DEFAULT_PROFILE: GlobalProfile = {
 // ==================== HELPERS ====================
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 const pct = (chance: number) => Math.random() * 100 < chance;
+
+// Effective enemy stat including active buffs/debuffs
+function enemyStat(ce: CombatEnemy, key: 'atk' | 'def' | 'mag' | 'spd' | 'int' | 'lck'): number {
+  let v = ce.def[key];
+  for (const b of ce.buffs) if (b.stat === key && b.value) v += b.value;
+  return Math.max(0, v);
+}
+
+const PASSIVE_SPECIALS = ['lastStand', 'resurrect', 'survive'];
 
 function makeStats(cls: ClassDef): GameStats {
   return {
@@ -88,6 +98,7 @@ function newRun(className: string, savedProgress?: { level: number; exp: number;
       buffs: [], skills: mergedSkills, magics: mergedMagics,
       narrativePhase: 0,
       level: savedProgress.level, exp: savedProgress.exp, expToNext: savedProgress.expToNext,
+      relics: [],
     };
   }
 
@@ -101,6 +112,7 @@ function newRun(className: string, savedProgress?: { level: number; exp: number;
     buffs: [], skills: startSkills, magics: startMagics,
     narrativePhase: 0,
     level: 1, exp: 0, expToNext: 20,
+    relics: [],
   };
 }
 
@@ -202,7 +214,7 @@ export default function App() {
   const [shakePlayer, setShakePlayer] = useState(false);
   const [audioStarted, setAudioStarted] = useState(false);
   const [typewriterDone, setTypewriterDone] = useState(false);
-  const [actionModal, setActionModal] = useState<null | 'skills' | 'magic' | 'items' | 'swap'>(null);
+  const [actionModal, setActionModal] = useState<null | 'skills' | 'magic' | 'items' | 'swap' | 'special'>(null);
   const [floorEvent, setFloorEvent] = useState<null | 'altar' | 'espejo' | 'fuente' | 'cadaver' | 'susurro' | 'trampa' | 'niebla' | 'grieta'>(null);
   const [showNotes, setShowNotes] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
@@ -219,6 +231,7 @@ export default function App() {
   const [floatDmg, setFloatDmg] = useState<{ id: number; val: string; crit: boolean; side: 'enemy' | 'player' } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const floatId = useRef(0);
+  const usedPassivesRef = useRef<string[]>([]);
 
   // Load profile
   useEffect(() => {
@@ -279,11 +292,16 @@ export default function App() {
     const handler = (e: KeyboardEvent) => {
       if (screen !== 'tower' || !run) return;
       if (phase === 'combat' && playerTurn) {
-        if (e.key === '1') doCombatAction('attack');
-        if (e.key === '2') doCombatAction('defend');
-        if (e.key === '3') doCombatAction('magic');
-        if (e.key === '5') doCombatAction('potion');
-        if (e.key === '6') doCombatAction('swap');
+        if (actionModal) {
+          if (e.key === 'Escape') setActionModal(null);
+          return;
+        }
+        if (e.key === '1') { const cAb = getClassAbility(run.className); if (cAb) doCombatAction('ability', { abilityId: cAb.id }); else doCombatAction('defend'); }
+        if (e.key === '2') setActionModal('skills');
+        if (e.key === '3') doCombatAction('attack');
+        if (e.key === '4') setActionModal('magic');
+        if (e.key === '5') setActionModal('items');
+        if (e.key === '6') setActionModal('special');
       }
       if (phase === 'decision') {
         if (e.key === 'a' || e.key === 'A') doFloorDecision('advance');
@@ -291,7 +309,7 @@ export default function App() {
         if (e.key === 'd' || e.key === 'D') doFloorDecision('meditate');
       }
       if (e.key === 's' || e.key === 'S') setShowStats(v => !v);
-      if (e.key === 'Escape') { setShowMenu(false); setShowStats(false); setShowSettings(false); }
+      if (e.key === 'Escape') { setShowMenu(false); setShowStats(false); setShowSettings(false); setActionModal(null); }
       if (e.key === ' ' || e.key === 'Enter') {
         if (phase === 'arrival') setPhase('decision');
         if (phase === 'empty') advanceFloor();
@@ -439,6 +457,15 @@ export default function App() {
     }
   }
 
+  // Apply a relic's passive effect permanently to a run state
+  function applyRelic(r: RelicDef, base: RunState): RunState {
+    const s = { ...base.stats };
+    if (r.effect === 'hpBoost') { const inc = Math.max(1, Math.round(s.maxHp * 0.1)); s.maxHp += inc; s.hp = Math.min(s.maxHp, s.hp + inc); }
+    if (r.effect === 'lckBoost') s.lck += Math.max(1, Math.round(s.lck * 0.1));
+    if (r.effect === 'intBoost') s.int += Math.max(1, Math.round(s.int * 0.1));
+    return { ...base, stats: s, permStats: { ...s, hp: s.maxHp, mp: s.maxMp }, relics: [...(base.relics || []), r] };
+  }
+
   // Helper: can add item? (max 10 types, max 19 per type)
   function canAddItem<T extends {id:string}>(arr: T[], item: T): boolean {
     const sameCount = arr.filter(x => x.id === item.id).length;
@@ -504,7 +531,7 @@ export default function App() {
       if (canAddItem(run.beverages, bev)) saveRun({ ...run, beverages: [...run.beverages, bev], score: run.score + 10 });
       addLog(`🥤 Encontraste: ${bev.name}`); discoverItem(bev.id);
       if (lurking) { addLog('👁 El olor no solo te atrajo a ti.'); setTimeout(() => resolveAmbush(20, 45, () => startEncounter()), 1200); }
-      else setPhase('itemFound');
+      else { setPostCombatData({ enemyName: '', damageTaken: 0, statsGained: {}, itemFound: `Encontraste: ${bev.name}` }); setPhase('itemFound'); }
       return;
     }
     const f = getFoodForFloor(run.floor, run.stats.lck);
@@ -518,6 +545,7 @@ export default function App() {
       addLog('👁 El olor no solo te atrajo a ti.');
       setTimeout(() => resolveAmbush(20, 45, () => startEncounter()), 1200);
     } else {
+      setPostCombatData({ enemyName: '', damageTaken: 0, statsGained: {}, itemFound: `Encontraste: ${f.name}` });
       setPhase('itemFound');
     }
   }
@@ -533,6 +561,7 @@ export default function App() {
       addLog('⚔ Pero algo lo custodiaba.');
       setTimeout(() => resolveAmbush(35, 20, () => startEncounter()), 1200);
     } else {
+      setPostCombatData({ enemyName: '', damageTaken: 0, statsGained: {}, itemFound: `Encontraste: ${p.name}` });
       setPhase('itemFound');
     }
   }
@@ -588,6 +617,7 @@ export default function App() {
 
     setPhase('combat');
     setDefending(false);
+    usedPassivesRef.current = [];
 
     // Handle ambush & speed initiative
     if (ambushState === 'enemy') {
@@ -607,7 +637,7 @@ export default function App() {
     }
   }
 
-  function doCombatAction(action: string, payload?: { abilityId?: string; itemIdx?: number; itemKind?: 'potion' | 'food' | 'beverage'; weaponIdx?: number }) {
+  function doCombatAction(action: string, payload?: { abilityId?: string; itemIdx?: number; itemKind?: 'potion' | 'food' | 'beverage'; weaponIdx?: number; specialEffect?: string }) {
     if (!run || !enemy || !playerTurn) return;
     const s = getEffectiveStats();
     if (!s) return;
@@ -625,22 +655,60 @@ export default function App() {
     switch (action) {
       case 'attack': {
         const atkName = CLASS_ATTACKS[run.className]?.name || 'Atacar';
-        if (rollDodge(enemyDef.spd, s.spd)) {
+        const w = getWeapon();
+        if (rollDodge(enemyStat(enemy, 'spd'), s.spd)) {
           turnLog.push(`El enemigo esquiva tu ${atkName}!`);
         } else {
-          const dmg = calcDamage(s.atk, enemyDef.def, 0, isCrit, ambushState === 'player' && ambushTurns > 0 ? 1.5 : 1);
+          let mult = ambushState === 'player' && ambushTurns > 0 ? 1.5 : 1;
+          let effDef = enemyStat(enemy, 'def');
+          let extraLog = '';
+          if (w) {
+            if (w.effect === 'cursedBlade') mult *= 1.4;
+            if (w.effect === 'shadowStrike' && ambushState === 'player' && ambushTurns > 0) mult *= 1.2;
+            if (w.effect === 'execute' && newEnemy.hp < newEnemy.maxHp * 0.25) mult *= 1.3;
+            if (w.effect === 'eternal') mult *= 1 + run.floor * 0.01;
+            if (w.effect === 'divine') mult *= 1.3;
+            if (w.effect === 'phaseStrike') effDef = Math.round(effDef * 0.7);
+            if (w.effect === 'dragonPierce' && enemyDef.isBoss) effDef = Math.round(effDef * 0.5);
+            if (w.effect === 'holy' && ['vampiro','zombie','clerigo_falso','paladin_oscuro','guerrero_oscuro','brujo_oscuro','serafin','falsa_deidad','lucifer','demonio','espectro','licantropo'].includes(enemyDef.id)) mult *= 1.5;
+            if (w.effect === 'sacrifice' && !usedPassivesRef.current.includes('weaponSacrifice')) {
+              usedPassivesRef.current.push('weaponSacrifice');
+              mult *= 2;
+              const lost = Math.max(1, Math.round(newRun.stats.maxHp * 0.2));
+              const newMax = Math.max(1, newRun.stats.maxHp - lost);
+              newRun.stats = { ...newRun.stats, maxHp: newMax, hp: Math.min(newRun.stats.hp, newMax) };
+              extraLog = ` 🩸 La espada devora ${lost} HP máximo.`;
+            }
+          }
+          const dmg = calcDamage(s.atk, effDef, 0, isCrit, mult);
           newEnemy.hp -= dmg;
-          turnLog.push(`⚔ ${atkName}: ${dmg} daño${isCrit ? ' ¡CRÍTICO!' : ''}`);
+          turnLog.push(`⚔ ${atkName}: ${dmg} daño${isCrit ? ' ¡CRÍTICO!' : ''}${extraLog}`);
           sfxHit();
           showFloat(String(dmg), isCrit, 'enemy');
           setShakeEnemy(true);
           setTimeout(() => setShakeEnemy(false), 300);
 
-          // Self-harm weapon
-          const w = getWeapon();
-          if (w?.selfHarm && w.effect === 'cursedBlade') {
-            newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - 3 };
-            turnLog.push('🩸 La espada maldita te drena 3 HP.');
+          // Weapon on-hit effects
+          if (w?.effect) {
+            if (w.effect === 'cursedBlade') {
+              newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - 3 };
+              turnLog.push('🩸 La espada maldita te drena 3 HP.');
+            }
+            if (w.effect === 'bleed' && pct(15)) { newEnemy.buffs.push({ id: 'bleed', name: 'BLD', turns: 3, stat: 'hp', value: -5 }); turnLog.push('🩸 ¡Sangrado!'); }
+            if (w.effect === 'burn' && pct(10)) { newEnemy.buffs.push({ id: 'burn', name: 'BRN', turns: 2, stat: 'hp', value: -6 }); turnLog.push('🔥 ¡Quemadura!'); }
+            if (w.effect === 'stun' && pct(15)) { newEnemy.buffs.push({ id: 'stun', name: 'STN', turns: 1 }); turnLog.push('💫 ¡Aturdido!'); }
+            if (w.effect === 'poison' && pct(25)) { newEnemy.buffs.push({ id: 'poison', name: 'PSN', turns: 3, stat: 'hp', value: -5 }); turnLog.push('☠ ¡Envenenado!'); }
+            if (w.effect === 'mpDrain') { const steal = Math.min(newEnemy.mp, 3); newEnemy.mp -= steal; newRun.stats = { ...newRun.stats, mp: Math.min(newRun.stats.maxMp, newRun.stats.mp + steal) }; if (steal > 0) turnLog.push(`💎 Robas ${steal} MP.`); }
+            if (w.effect === 'doublecast' && pct(25)) { const ex = Math.max(1, Math.round(dmg * 0.5)); newEnemy.hp -= ex; turnLog.push(`✨ Doble lanzamiento: +${ex} daño.`); }
+            if (w.effect === 'void' && !usedPassivesRef.current.includes('weaponVoid')) {
+              usedPassivesRef.current.push('weaponVoid');
+              if (newEnemy.buffs.length > 0) { newEnemy.buffs.shift(); turnLog.push('🕳 El Vacío borra un efecto enemigo.'); }
+              else turnLog.push('🕳 El Vacío no encuentra nada que borrar.');
+            }
+          }
+          if (w?.selfHarm && !['cursedBlade', 'sacrifice', 'doublecast', 'void'].includes(w.effect || '')) {
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - 2) };
+            turnLog.push('🩸 El arma te drena 2 HP.');
           }
 
           // Lifesteal check
@@ -663,9 +731,15 @@ export default function App() {
         if (!ab) { setPlayerTurn(true); setCombatAction(null); return; }
         // Cost handling: mp, hp, or none
         const cType = ab.costType || 'mp';
+        const pactIdx = newRun.buffs.findIndex(b => b.id === 'bloodPact');
         if (cType === 'mp' && ab.cost > 0) {
-          if (run.stats.mp < ab.cost) { turnLog.push(`⚠ MP insuficiente para ${ab.name} (${ab.cost} MP).`); setPlayerTurn(true); setCombatAction(null); return; }
-          newRun.stats = { ...newRun.stats, mp: newRun.stats.mp - ab.cost };
+          if (pactIdx >= 0 && ab.type === 'magic') {
+            newRun.buffs = newRun.buffs.filter((_, i) => i !== pactIdx);
+            turnLog.push('🩸 Pacto de Sangre: el hechizo no consume MP.');
+          } else {
+            if (run.stats.mp < ab.cost) { turnLog.push(`⚠ MP insuficiente para ${ab.name} (${ab.cost} MP).`); for (const l of turnLog) addLog(l); setPlayerTurn(true); setCombatAction(null); return; }
+            newRun.stats = { ...newRun.stats, mp: newRun.stats.mp - ab.cost };
+          }
         } else if (cType === 'hp' && ab.cost > 0) {
           const hpCost = Math.round(newRun.stats.maxHp * ab.cost / 100);
           newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
@@ -869,22 +943,41 @@ export default function App() {
           speak(`Perdonas a ${enemyDef.name}. La misericordia te restaura.`);
           for (const l of turnLog) addLog(l); saveRun(newRun); setEnemy(null); setPhase('postCombat'); setPostCombatData({ enemyName: enemyDef.name + ' (perdonado)', damageTaken: 0, statsGained: {} }); return;
         }
-        if (ab.effect === 'heal') {
-          const heal = Math.round(newRun.stats.maxHp * 0.3);
+        if (ab.effect === 'heal' || ab.effect === 'healBuff') {
+          const pctHeal = ab.effect === 'healBuff' ? 0.15 : 0.3;
+          const heal = Math.round(newRun.stats.maxHp * pctHeal);
           newRun.stats = { ...newRun.stats, hp: Math.min(newRun.stats.maxHp, newRun.stats.hp + heal) };
           turnLog.push(`💚 ${ab.name}: recuperas ${heal} HP.`);
+          if (ab.effect === 'healBuff') {
+            newRun.buffs = [...newRun.buffs, { id: 'defbuff', name: 'DEF↑', turns: 2, stat: 'def', value: Math.round(s.def * 0.25) }];
+            turnLog.push('🧬 DEF +25% por 2t.');
+          }
           sfxHeal();
         } else {
-          const dodged = ab.type === 'skill' && rollDodge(enemyDef.spd, s.spd);
+          const noMiss = ab.effect === 'noMiss' || ab.effect === 'copyLast';
+          const dodged = !noMiss && ab.type === 'skill' && rollDodge(enemyStat(newEnemy, 'spd'), s.spd);
           if (dodged) {
             turnLog.push(`${enemyDef.name} esquiva tu ${ab.name}!`);
           } else {
             const scaleStat = ab.scaling === 'atk' ? s.atk : s.mag;
+            let powerMul = ab.power;
+            let critUse = isCrit;
+            if (ab.effect === 'critUp') critUse = rollCrit(s.lck, 35);
+            if (ab.effect === 'assassin' && newEnemy.hp > newEnemy.maxHp * 0.8) critUse = true;
+            const wEff = getWeapon()?.effect;
+            if (ab.type === 'magic' && wEff === 'judgement') critUse = rollCrit(s.lck, 25);
+            if (wEff === 'doublecast' && pct(25)) { powerMul *= 1.5; turnLog.push('✨ El grimorio duplica el lanzamiento.'); }
+            if (ab.type === 'magic') {
+              const chIdx = newRun.buffs.findIndex(b => b.id === 'channel');
+              if (chIdx >= 0) { powerMul *= 2; newRun.buffs = newRun.buffs.filter((_, i) => i !== chIdx); turnLog.push('🌀 ¡Canalización duplica el hechizo!'); }
+            }
+            let defForCalc = enemyStat(newEnemy, 'def');
+            if (ab.effect === 'pierce') defForCalc = Math.round(defForCalc * 0.7);
             const dmg = ab.scaling === 'atk'
-              ? calcDamage(scaleStat, enemyDef.def, 0, isCrit, ab.power * (ab.effect === 'pierce' ? 1 : 1))
-              : calcMagicDamage(scaleStat, enemyDef.spd, 0, isCrit, ab.power);
+              ? calcDamage(scaleStat, defForCalc, 0, critUse, powerMul)
+              : calcMagicDamage(scaleStat, enemyStat(newEnemy, 'spd'), 0, critUse, powerMul);
             newEnemy.hp -= dmg;
-            turnLog.push(`${ab.icon} ${ab.name}: ${dmg} daño${isCrit ? ' ¡CRÍTICO!' : ''}`);
+            turnLog.push(`${ab.icon} ${ab.name}: ${dmg} daño${critUse ? ' ¡CRÍTICO!' : ''}`);
             ab.type === 'magic' ? sfxMagic() : sfxHit();
             setShakeEnemy(true); setTimeout(() => setShakeEnemy(false), 300);
 
@@ -919,7 +1012,240 @@ export default function App() {
             if (ab.effect === 'confusion') { newEnemy.buffs.push({ id: 'confuse', name: 'CNF', turns: 2 }); turnLog.push('💀 Confusión.'); }
             if (ab.effect === 'chaos') { const chaosRoll = Math.random(); if (chaosRoll < 0.4) { newEnemy.hp -= Math.round(dmg * 1.5); turnLog.push('🌀 ¡Caos masivo!'); } else if (chaosRoll < 0.6) { const h = Math.round(newRun.stats.maxHp * 0.2); newRun.stats = { ...newRun.stats, hp: Math.min(newRun.stats.maxHp, newRun.stats.hp + h) }; turnLog.push('🌀 Caos te cura.'); } else { turnLog.push('🌀 El caos se disipa sin efecto.'); } }
             if (ab.effect === 'floorScale') { const floorBonus = Math.round(dmg * (1 + run.floor * 0.01)); newEnemy.hp -= Math.max(0, floorBonus - dmg); turnLog.push(`🎭 Magia escala con piso ${run.floor}.`); }
+            if (ab.effect === 'copyLast') { turnLog.push('🦫 Mimetismo: copias el último ataque.'); }
+            if (ab.effect === 'trapStun') { newEnemy.buffs.push({ id: 'stun', name: 'STN', turns: 1 }); newEnemy.buffs.push({ id: 'defbreak', name: 'DEF↓', turns: 2, stat: 'def', value: -Math.round(enemyStat(newEnemy, 'def') * 0.2) }); turnLog.push('⛓️ Aturde y -20% DEF.'); }
+            if (ab.effect === 'stunChance' && pct(20)) { newEnemy.buffs.push({ id: 'stun', name: 'STN', turns: 1 }); turnLog.push('💫 Aturdido.'); }
+            if (ab.effect === 'evolvingDebuff') {
+              const opts = [{ id: 'poison', name: 'PSN', stat: 'hp', value: -4, txt: 'Veneno' }, { id: 'burn', name: 'BRN', stat: 'hp', value: -5, txt: 'Quemadura' }, { id: 'slow', name: 'SLW', txt: 'Ralentizado' }, { id: 'curse', name: 'CRS', txt: 'Maldito' }];
+              const o = opts[Math.floor(Math.random() * opts.length)];
+              newEnemy.buffs.push({ id: o.id, name: o.name, turns: 2, ...(o.stat ? { stat: o.stat, value: o.value } : { stat: 'def', value: -Math.round(enemyStat(newEnemy, 'def') * 0.1) }) });
+              turnLog.push(`🧪 Cepa mutante: ${o.txt}.`);
+            }
+            if (ab.effect === 'statSwap') {
+              for (const k of ['atk', 'def'] as const) {
+                newRun.buffs.push({ id: `swap_${k}`, name: `${k.toUpperCase()}↑`, turns: 2, stat: k, value: Math.round(s[k] * 0.15) });
+                newEnemy.buffs.push({ id: `eswap_${k}`, name: `${k.toUpperCase()}↓`, turns: 2, stat: k, value: -Math.round(enemyStat(newEnemy, k) * 0.15) });
+              }
+              turnLog.push('🎼 Intercambias fuerza con el enemigo.');
+            }
+            if (ab.effect === 'reflect') { newRun.buffs = [...newRun.buffs, { id: 'reflect', name: 'REF↩', turns: 1 }]; turnLog.push('↩️ Reflejas 40% del daño físico por 1t.'); }
+            if (ab.effect === 'drainAll') {
+              for (const k of ['atk', 'def', 'mag', 'spd'] as const) newEnemy.buffs.push({ id: `drain_${k}`, name: `${k.toUpperCase()}↓`, turns: 4, stat: k, value: -Math.round(enemyStat(newEnemy, k) * 0.15) });
+              turnLog.push('👑 Trono de Cenizas: -15% a las stats enemigas por 4t.');
+            }
           }
+        }
+        break;
+      }
+      case 'special': {
+        const clsDef = getCls();
+        const sp = clsDef?.specials.find(x => x.effect === payload?.specialEffect);
+        if (!sp) { setPlayerTurn(true); setCombatAction(null); return; }
+        if (run.stats.mas < sp.mas) {
+          turnLog.push(`⚠ Necesitas ${sp.mas} MAS para ${sp.name}.`);
+          for (const l of turnLog) addLog(l); setPlayerTurn(true); setCombatAction(null); return;
+        }
+        const eDefEff = enemyStat(enemy, 'def');
+        const eSpdEff = enemyStat(enemy, 'spd');
+        const magicCrit = getWeapon()?.effect === 'judgement' ? rollCrit(s.lck, 25) : isCrit;
+        const addBuff = (b: StatusEffect) => { newRun.buffs = [...newRun.buffs, b]; };
+        const addEnemyBuff = (b: StatusEffect) => { newEnemy.buffs.push(b); };
+        switch (sp.effect) {
+          case 'shieldBuff':
+            addBuff({ id: 'defbuff', name: 'DEF↑', turns: 3, stat: 'def', value: Math.round(s.def * 0.4) });
+            turnLog.push('🛡 Escudo Inquebrantable: DEF +40% por 3 turnos.');
+            break;
+          case 'holyCharge': {
+            const dmg = calcDamage(s.atk, eDefEff, 0, isCrit, 2.2);
+            newEnemy.hp -= dmg;
+            turnLog.push(`✨ Carga Sagrada: ${dmg} daño${isCrit ? ' ¡CRÍTICO!' : ''}`);
+            if (pct(25)) { addEnemyBuff({ id: 'stun', name: 'STN', turns: 1 }); turnLog.push('💫 ¡Aturdido!'); }
+            sfxHit(); showFloat(String(dmg), isCrit, 'enemy');
+            break;
+          }
+          case 'bastion': {
+            const hpCost = Math.round(newRun.stats.maxHp * 0.1);
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
+            addBuff({ id: 'bastion', name: 'BST', turns: 1 });
+            turnLog.push(`🛡 Bastión: reduces el daño recibido 60% este turno. -${hpCost} HP.`);
+            break;
+          }
+          case 'arcaneStorm': {
+            if (run.stats.mp < 20) { turnLog.push('⚠ Necesitas 20 MP para Tormenta Arcana.'); for (const l of turnLog) addLog(l); setPlayerTurn(true); setCombatAction(null); return; }
+            newRun.stats = { ...newRun.stats, mp: run.stats.mp - 20 };
+            const dmg = calcMagicDamage(s.mag, eSpdEff, 0, magicCrit, 3.0);
+            newEnemy.hp -= dmg;
+            turnLog.push(`🌩 Tormenta Arcana: ${dmg} daño${magicCrit ? ' ¡CRÍTICO!' : ''}`);
+            sfxMagic(); showFloat(String(dmg), magicCrit, 'enemy');
+            break;
+          }
+          case 'manaBarrier': {
+            const mpConv = Math.max(1, Math.round(run.stats.mp * 0.5));
+            newRun.stats = { ...newRun.stats, mp: run.stats.mp - mpConv };
+            addBuff({ id: 'shield', name: 'ESC', turns: 4, value: mpConv });
+            turnLog.push(`🔷 Barrera de Maná: ${mpConv} MP se convierten en escudo.`);
+            break;
+          }
+          case 'channel':
+            addBuff({ id: 'channel', name: 'CANAL', turns: 2 });
+            turnLog.push('🌀 Canalización: tu siguiente hechizo hará el doble de daño.');
+            break;
+          case 'arcaneDrain': {
+            const steal = Math.min(newEnemy.mp, 12 + run.level);
+            newEnemy.mp -= steal;
+            newRun.stats = { ...newRun.stats, mp: Math.min(newRun.stats.maxMp, run.stats.mp + steal) };
+            turnLog.push(`💎 Drenaje Arcano: robas ${steal} MP.`);
+            break;
+          }
+          case 'sneakCrit': {
+            const crit = newEnemy.hp > newEnemy.maxHp * 0.7;
+            const dmg = calcDamage(s.atk, eDefEff, 0, crit || isCrit, 1.6);
+            newEnemy.hp -= dmg;
+            turnLog.push(`🗡 Golpe Traicionero: ${dmg} daño${crit ? ' ¡CRÍTICO!' : ''}`);
+            sfxHit(); showFloat(String(dmg), crit, 'enemy');
+            break;
+          }
+          case 'perfectDodge':
+            addBuff({ id: 'perfectDodge', name: 'EVD!', turns: 2 });
+            turnLog.push('💨 Evasión Perfecta: esquivas los próximos 2 ataques.');
+            break;
+          case 'shadowPoison':
+            addEnemyBuff({ id: 'poison', name: 'PSN', turns: 3, stat: 'hp', value: -Math.max(1, Math.round(newEnemy.maxHp * 0.05)) });
+            addEnemyBuff({ id: 'guilt', name: 'ATK↓', turns: 3, stat: 'atk', value: -Math.round(enemyStat(enemy, 'atk') * 0.2) });
+            turnLog.push('☠ Veneno de Sombra: veneno fuerte y -20% ATK enemigo por 3t.');
+            break;
+          case 'stealBuffs': {
+            const stolen = newEnemy.buffs.filter(b => b.turns > 0);
+            newRun.buffs = [...newRun.buffs, ...stolen];
+            newEnemy.buffs = [];
+            turnLog.push(`🎲 Robo de Fortuna: robas ${stolen.length} efecto(s) enemigo(s).`);
+            break;
+          }
+          case 'holyJudge': {
+            const dmg = calcDamage(s.atk + Math.round(s.mag * 0.6), Math.round(eDefEff * 0.7), 0, isCrit, 1.3);
+            newEnemy.hp -= dmg;
+            turnLog.push(`☀ Juicio Luminoso: ${dmg} daño híbrido${isCrit ? ' ¡CRÍTICO!' : ''}`);
+            sfxMagic(); showFloat(String(dmg), isCrit, 'enemy');
+            break;
+          }
+          case 'protectAura':
+            addBuff({ id: 'defbuff', name: 'DEF↑', turns: 3, stat: 'def', value: Math.round(s.def * 0.25) });
+            addBuff({ id: 'regen', name: 'REG', turns: 3, value: Math.round(newRun.stats.maxHp * 0.05) });
+            turnLog.push('✨ Aura de Protección: DEF +25% y +5% HP/turno por 3t.');
+            break;
+          case 'sacrifice': {
+            const hpCost = Math.round(newRun.stats.maxHp * 0.3);
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
+            const dmg = Math.round(hpCost * 1.5 + s.atk * 1.5);
+            newEnemy.hp -= dmg;
+            turnLog.push(`⚔ Sacrificio: ${dmg} daño verdadero. -${hpCost} HP.`);
+            sfxHit(); showFloat(String(dmg), false, 'enemy');
+            break;
+          }
+          case 'fury': {
+            const hpCost = Math.round(newRun.stats.maxHp * 0.1);
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
+            addBuff({ id: 'fury_atk', name: 'FUR⚔', turns: 3, stat: 'atk', value: Math.round(s.atk * 0.5) });
+            addBuff({ id: 'fury_def', name: 'FUR●', turns: 3, stat: 'def', value: -Math.round(s.def * 0.3) });
+            turnLog.push(`💢 Furia Berserker: ATK +50%, DEF -30% por 3t. -${hpCost} HP.`);
+            break;
+          }
+          case 'execute': {
+            const weak = newEnemy.hp <= newEnemy.maxHp * 0.25;
+            const dmg = calcDamage(s.atk, eDefEff, 0, isCrit, weak ? 2.5 : 1.2);
+            newEnemy.hp -= dmg;
+            turnLog.push(`🪓 Ejecución: ${dmg} daño${weak ? ' ¡masivo!' : ' (el enemigo no está débil)'}`);
+            sfxHit(); showFloat(String(dmg), isCrit, 'enemy');
+            break;
+          }
+          case 'warCry': {
+            const hpCost = Math.round(newRun.stats.maxHp * 0.05);
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
+            addBuff({ id: 'atkbuff', name: 'ATK↑', turns: 3, stat: 'atk', value: Math.round(s.atk * 0.25) });
+            addBuff({ id: 'spdbuff', name: 'SPD↑', turns: 3, stat: 'spd', value: Math.round(s.spd * 0.25) });
+            turnLog.push(`📢 Grito de Guerra: ATK y SPD +25% por 3t. -${hpCost} HP.`);
+            break;
+          }
+          case 'devastate': {
+            const dmg = calcDamage(s.atk, Math.round(eDefEff * 0.5), 0, isCrit, 1.8);
+            newEnemy.hp -= dmg;
+            turnLog.push(`💥 Golpe Devastador: ${dmg} daño (ignora 50% DEF)${isCrit ? ' ¡CRÍTICO!' : ''}`);
+            sfxHit(); showFloat(String(dmg), isCrit, 'enemy');
+            break;
+          }
+          case 'bloodPact': {
+            const hpCost = Math.round(newRun.stats.maxHp * 0.15);
+            newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - hpCost) };
+            addBuff({ id: 'bloodPact', name: 'PACTO', turns: 3 });
+            turnLog.push(`🩸 Pacto de Sangre: tu próximo hechizo no cuesta MP. -${hpCost} HP.`);
+            break;
+          }
+          case 'eternalCurse': {
+            for (const k of ['atk', 'def', 'mag', 'spd', 'lck'] as const) {
+              const base = enemyStat(enemy, k);
+              if (base > 0) addEnemyBuff({ id: `curse_${k}`, name: `${k.toUpperCase()}↓`, turns: 4, stat: k, value: -Math.round(base * 0.2) });
+            }
+            turnLog.push('💜 Maldición Eterna: -20% a todas las stats enemigas por 4t.');
+            break;
+          }
+          case 'darkSummon':
+            addEnemyBuff({ id: 'poison', name: 'SOM', turns: 3, stat: 'hp', value: -Math.max(1, Math.round(s.mag * 0.3)) });
+            turnLog.push('👤 Invocación Oscura: una sombra ataca cada turno por 3t.');
+            break;
+          case 'dimensionalRift': {
+            const r = Math.random();
+            if (r < 0.45) {
+              const dmg = calcMagicDamage(s.mag, eSpdEff, 0, isCrit, 3.2);
+              newEnemy.hp -= dmg;
+              turnLog.push(`🌀 Desgarro Dimensional: ¡${dmg} daño devastador!`);
+              sfxMagic(); showFloat(String(dmg), true, 'enemy');
+            } else if (r < 0.75) {
+              newRun.stats = { ...newRun.stats, hp: newRun.stats.maxHp, mp: newRun.stats.maxMp };
+              turnLog.push('🌀 El desgarro absorbe tu maldición: HP y MP al máximo.');
+            } else {
+              const dmg = Math.round(newRun.stats.maxHp * 0.15);
+              newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - dmg) };
+              const b = (['atk', 'def', 'mag', 'spd'] as const)[Math.floor(Math.random() * 4)];
+              addBuff({ id: 'rift', name: 'RIFT', turns: 3, stat: b, value: Math.round((s as unknown as Record<string, number>)[b] * 0.3) });
+              turnLog.push(`🌀 El desgarro te devora: -${dmg} HP, +30% ${b.toUpperCase()} por 3t.`);
+            }
+            break;
+          }
+          case 'adapt': {
+            const abId = enemyDef.learnableSkill || enemyDef.learnableMagic || enemyDef.abilities[0];
+            const copied = abId ? ABILITIES.find(a => a.id === abId) : undefined;
+            if (copied && copied.power > 0) {
+              const dmg = copied.scaling === 'mag'
+                ? calcMagicDamage(s.mag, eSpdEff, 0, isCrit, copied.power)
+                : calcDamage(s.atk, eDefEff, 0, isCrit, copied.power);
+              newEnemy.hp -= dmg;
+              turnLog.push(`👤 Adaptación: copias ${copied.icon} ${copied.name} → ${dmg} daño.`);
+              sfxHit(); showFloat(String(dmg), isCrit, 'enemy');
+            } else {
+              for (const k of ['atk', 'def', 'mag', 'spd'] as const) {
+                addBuff({ id: `adapt_${k}`, name: `${k.toUpperCase()}↑`, turns: 2, stat: k, value: Math.round((s as unknown as Record<string, number>)[k] * 0.2) });
+              }
+              turnLog.push('👤 Adaptación: +20% a tus stats por 2t.');
+            }
+            break;
+          }
+          case 'ironWill': {
+            newRun.buffs = newRun.buffs.filter(b => !['poison', 'burn', 'infection', 'curse', 'guilt', 'blind', 'slow', 'lckdrain', 'terror'].includes(b.id));
+            addBuff({ id: 'ironWill', name: 'VOL', turns: 2 });
+            turnLog.push('👤 Voluntad Humana: inmune a estados por 2 turnos.');
+            break;
+          }
+          case 'transcend': {
+            const p = newRun.permStats;
+            const total = p.hp + p.mp + p.atk + p.def + p.mag + p.int + p.spd + p.lck;
+            const dmg = Math.max(1, Math.round(total * 0.5));
+            newEnemy.hp -= dmg;
+            turnLog.push(`👑 Trascendencia: ${dmg} daño puro de tus stats permanentes.`);
+            sfxMagic(); showFloat(String(dmg), true, 'enemy');
+            break;
+          }
+          default:
+            turnLog.push(`${sp.name}: pasiva activada automáticamente.`);
         }
         break;
       }
@@ -1008,13 +1334,13 @@ export default function App() {
     let turnLog: string[] = [];
     let workEnemy = { ...ce, buffs: [...ce.buffs] };
 
-    // Process enemy DoT (bleed/burn) and check stun
+    // Process enemy DoT (any hp-loss buff) and check stun
     let enemyStunned = false;
     const survivingEnemyBuffs: StatusEffect[] = [];
     for (const b of workEnemy.buffs) {
-      if ((b.id === 'bleed' || b.id === 'burn') && b.value) {
+      if (b.stat === 'hp' && b.value && b.value < 0) {
         workEnemy.hp += b.value;
-        turnLog.push(`${b.id === 'bleed' ? '🩸' : '🔥'} ${eDef.name} sufre ${-b.value} (${b.name}).`);
+        turnLog.push(`☠ ${eDef.name} sufre ${-b.value} (${b.name}).`);
       }
       if (b.id === 'stun') enemyStunned = true;
       if (b.turns > 1) survivingEnemyBuffs.push({ ...b, turns: b.turns - 1 });
@@ -1038,76 +1364,152 @@ export default function App() {
     ce = workEnemy;
 
     // Enemy attack
-    const playerDodge = rollDodge(s.spd, eDef.spd, meditationBuff ? 10 : 0);
+    let playerStunned = false;
+    const perfectDodge = newRun.buffs.some(b => b.id === 'perfectDodge');
+    const playerDodge = perfectDodge || rollDodge(s.spd, enemyStat(ce, 'spd'), meditationBuff ? 10 : 0);
     if (playerDodge) {
-      turnLog.push(`» Esquivas el ataque de ${eDef.name}!`);
+      turnLog.push(perfectDodge ? `» Esquivas el ataque de ${eDef.name} con Evasión Perfecta!` : `» Esquivas el ataque de ${eDef.name}!`);
     } else {
       const defMod = defending ? 1.5 : 1;
-      const rawDmg = calcDamage(eDef.atk, Math.round(s.def * defMod), 0, pct(5));
-      const dmg = Math.max(1, rawDmg);
-      newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - dmg };
-      turnLog.push(`💥 ${eDef.name} ataca por ${dmg} daño${defending ? ' (defendido)' : ''}.`);
-      sfxDamage();
-      showFloat(String(dmg), false, 'player');
-      setShakePlayer(true);
-      setHitFlash(true);
-      setEnemyLunge(true);
-      setTimeout(() => { setShakePlayer(false); setHitFlash(false); setEnemyLunge(false); }, 500);
+      let dmg = Math.max(1, calcDamage(enemyStat(ce, 'atk'), Math.round(s.def * defMod), 0, pct(5)));
+      if (newRun.buffs.some(b => b.id === 'bastion')) {
+        dmg = Math.max(1, Math.round(dmg * 0.4));
+        turnLog.push('🛡 Bastión reduce el daño 60%.');
+      }
+      const shieldBuff = newRun.buffs.find(b => b.id === 'shield' && (b.value || 0) > 0);
+      if (shieldBuff) {
+        const absorbed = Math.min(shieldBuff.value || 0, dmg);
+        shieldBuff.value = (shieldBuff.value || 0) - absorbed;
+        dmg -= absorbed;
+        turnLog.push(`🔷 La barrera absorbe ${absorbed} daño.`);
+        if ((shieldBuff.value || 0) <= 0) newRun.buffs = newRun.buffs.filter(b => b !== shieldBuff);
+      }
+      if (dmg > 0) {
+        newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - dmg };
+        turnLog.push(`💥 ${eDef.name} ataca por ${dmg} daño${defending ? ' (defendido)' : ''}.`);
+        sfxDamage();
+        showFloat(String(dmg), false, 'player');
+        setShakePlayer(true);
+        setHitFlash(true);
+        setEnemyLunge(true);
+        setTimeout(() => { setShakePlayer(false); setHitFlash(false); setEnemyLunge(false); }, 500);
+      } else {
+        turnLog.push('🔷 La barrera bloquea el ataque por completo.');
+      }
+
+      // Relic thorns and Reflect buff
+      if (dmg > 0) {
+        if ((newRun.relics || []).some(r => r.effect === 'thorns')) {
+          const th = Math.max(1, Math.round(s.def * 0.1));
+          ce = { ...ce, hp: Math.max(0, ce.hp - th) };
+          turnLog.push(`👑 La reliquia devuelve ${th} daño.`);
+        }
+        if (newRun.buffs.some(b => b.id === 'reflect')) {
+          const back = Math.max(1, Math.round(dmg * 0.4));
+          ce = { ...ce, hp: Math.max(0, ce.hp - back) };
+          newRun.buffs = newRun.buffs.filter(b => b.id !== 'reflect');
+          turnLog.push(`↩️ Reflejas ${back} daño.`);
+        }
+      }
 
       // Check if enemy uses its special abilities
+      const KEYWORD_EFFECT: Record<string, string> = {
+        howl: 'spdBuff', howlPack: 'atkBuff', drain: 'drain', fade: 'evasionBuff',
+        darkHeal: 'heal', blessCorrupt: 'curse', revive: 'heal', wail: 'slow',
+        intangible: 'evasionBuff', feverBite: 'poisonBurn', contagion: 'toxicAll',
+        aberrantHeal: 'heal', deformClaw: 'selfHarm', primordialMagic: 'floorScale',
+        timePardox: 'curseAll', rabidBite: 'infection', savageCharge: 'stun',
+        killerInstinct: 'critBuff', juicioFinal: 'floorScale', coronaEspinas: 'reflect',
+        palabraDivina: 'burn', protectAura: 'tankBuff', fury: 'fury',
+        eternalCurse: 'curseAll', darkSummon: 'drainAll',
+      };
+      const kw = eDef.abilities.find(a => KEYWORD_EFFECT[a]) || eDef.abilities[0];
       const abId = eDef.learnableSkill || eDef.learnableMagic || eDef.abilities[0];
-      const ab = abId ? ABILITIES.find(a => a.id === abId || a.id === eDef.abilities[0]) : null;
-      if (ab && pct(40)) {
-        turnLog.push(`⚡ ¡${eDef.name} usa ${ab.icon} ${ab.name}!`);
-        if (ab.effect === 'drain' || eDef.abilities.includes('drain')) {
+      const ab = abId ? ABILITIES.find(a => a.id === abId) : undefined;
+      const mapped = kw ? KEYWORD_EFFECT[kw] : undefined;
+      const eff = ab?.effect || mapped;
+      if (eff && pct(45)) {
+        turnLog.push(`⚡ ¡${eDef.name} usa ${ab ? `${ab.icon} ${ab.name}` : kw}!`);
+        if (eff === 'drain' || eDef.abilities.includes('drain')) {
           const drain = Math.round(dmg * 0.4);
           const newCe = { ...ce, hp: Math.min(ce.maxHp, ce.hp + drain) };
           setEnemy(newCe);
           turnLog.push(`🧛 drena ${drain} HP.`);
         }
-        if (ab.effect === 'poison' || eDef.abilities.includes('poison')) {
-          turnLog.push(`☠ ¡Envenenado! (-5 HP/turno, 3 turnos)`);
-          newRun.buffs = [...newRun.buffs, { id: 'poison', name: 'PSN', turns: 3, stat: 'hp', value: -5 }];
+        if (eff === 'heal' || eff === 'healBuff') {
+          const h = Math.round(ce.maxHp * 0.2);
+          ce = { ...ce, hp: Math.min(ce.maxHp, ce.hp + h) };
+          turnLog.push(`⛪ se cura ${h} HP.`);
         }
-        if (ab.effect === 'bleed' || eDef.abilities.includes('bleed')) {
+        if (eff === 'poison' || eff === 'poisonBurn' || eff === 'toxicAll' || eff === 'plagueAll' || eff === 'infection') {
+          const turns = eff === 'poison' ? 3 : 2;
+          newRun.buffs = [...newRun.buffs, { id: 'poison', name: 'PSN', turns, stat: 'hp', value: eff === 'infection' ? -3 : -5 }];
+          turnLog.push('☠ ¡Envenenado!');
+        }
+        if (eff === 'poisonBurn' || eff === 'toxicAll' || eff === 'plagueAll') {
+          newRun.buffs = [...newRun.buffs, { id: 'poison', name: 'BRN', turns: 2, stat: 'hp', value: -5 }];
+          turnLog.push('🔥 ¡Quemadura!');
+        }
+        if (eff === 'bleed' || eDef.abilities.includes('bleed')) {
           turnLog.push(`🩸 ¡Sangrado! (-4 HP/turno, 3 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'poison', name: 'BLD', turns: 3, stat: 'hp', value: -4 }];
         }
-        if (ab.effect === 'burn' || eDef.abilities.includes('burn')) {
+        if (eff === 'burn' || eDef.abilities.includes('burn')) {
           turnLog.push(`🔥 ¡Quemadura! (-6 HP/turno, 2 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'poison', name: 'BRN', turns: 2, stat: 'hp', value: -6 }];
         }
-        if (ab.effect === 'slow' || ab.effect === 'freeze') {
+        if (eff === 'slow' || eff === 'freeze') {
           turnLog.push(`❄️ ¡Ralentizado! (-30% SPD, 3 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'slow', name: 'SLW', turns: 3, stat: 'spd', value: -Math.round(s.spd * 0.3) }];
         }
-        if (ab.effect === 'curse' || ab.effect === 'curseAll') {
+        if (eff === 'curse' || eff === 'curseAll' || eff === 'drainAll' || eff === 'terrorDebuff') {
           turnLog.push(`💜 ¡Maldición! (-15% DEF y ATK, 3 turnos)`);
-          newRun.buffs = [...newRun.buffs, { id: 'curse', name: 'CRS', turns: 3, stat: 'def', value: -Math.round(s.def * 0.15) }];
+          newRun.buffs = [...newRun.buffs, { id: 'curse', name: 'CRS', turns: 3, stat: 'def', value: -Math.round(s.def * 0.15) }, { id: 'curse2', name: 'ATK↓', turns: 3, stat: 'atk', value: -Math.round(s.atk * 0.15) }];
         }
-        if (ab.effect === 'guilt' || eDef.abilities.includes('guiltyPlea')) {
+        if (eff === 'guilt' || eDef.abilities.includes('guiltyPlea')) {
           turnLog.push(`🥺 ¡Culpa! El peso moral te debilita (-20% ATK, 2 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'guilt', name: 'GLT', turns: 2, stat: 'atk', value: -Math.round(s.atk * 0.2) }];
         }
-        if (ab.effect === 'lckDrain') {
+        if (eff === 'lckDrain') {
           turnLog.push(`🐦‍⬛ ¡Mala suerte! (-5 LCK, 3 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'lckdrain', name: 'LCK↓', turns: 3, stat: 'lck', value: -5 }];
         }
-        if (ab.effect === 'blind') {
+        if (eff === 'blind') {
           turnLog.push(`🕊️ ¡Cegado! Tu precisión y evasión disminuyen (2 turnos)`);
           newRun.buffs = [...newRun.buffs, { id: 'blind', name: 'BLN', turns: 2, stat: 'spd', value: -5 }];
+        }
+        if (eff === 'stun' || eff === 'stunChance' || eff === 'trapStun') {
+          playerStunned = true;
+          turnLog.push('💫 ¡Estás aturdido y pierdes tu próximo turno!');
+        }
+        if (eff === 'spdBuff' || eff === 'evasionBuff' || eff === 'speedBuff') {
+          ce = { ...ce, buffs: [...ce.buffs, { id: 'e_spd', name: 'SPD↑', turns: 3, stat: 'spd', value: Math.round(enemyStat(ce, 'spd') * 0.25) }] };
+          turnLog.push('💨 gana velocidad.');
+        }
+        if (eff === 'tankBuff' || eff === 'protectAura') {
+          ce = { ...ce, buffs: [...ce.buffs, { id: 'e_def', name: 'DEF↑', turns: 3, stat: 'def', value: Math.round(enemyStat(ce, 'def') * 0.35) }] };
+          turnLog.push('🛡 gana defensa.');
+        }
+        if (eff === 'fury' || eff === 'critBuff' || eff === 'royalBuff' || eff === 'alphaBuff') {
+          ce = { ...ce, buffs: [...ce.buffs, { id: 'e_atk', name: 'ATK↑', turns: 3, stat: 'atk', value: Math.round(enemyStat(ce, 'atk') * 0.25) }] };
+          turnLog.push('⚔ gana fuerza.');
+        }
+        if (eff === 'floorScale') {
+          const extra = Math.round(dmg * (1 + ce.def.floors[0] * 0.01) * 0.5);
+          newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - extra };
+          turnLog.push(`🎭 magia primordial: +${extra} daño.`);
         }
       } else {
         // Boss special: second attack chance
         if (eDef.isBoss && pct(40)) {
-          const dmg2 = Math.max(1, calcDamage(Math.round(eDef.atk * 0.7), Math.round(s.def * defMod), 0, false));
+          const dmg2 = Math.max(1, calcDamage(Math.round(enemyStat(ce, 'atk') * 0.7), Math.round(s.def * defMod), 0, false));
           newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - dmg2 };
           turnLog.push(`👑 ${eDef.name} ataca de nuevo por ${dmg2}!`);
         }
 
         // Enemy magic attack chance
         if (eDef.mag > 10 && ce.mp >= 5 && pct(35)) {
-          const mgDmg = calcMagicDamage(eDef.mag, s.int, 0, false);
+          const mgDmg = calcMagicDamage(enemyStat(ce, 'mag'), s.int, 0, false);
           newRun.stats = { ...newRun.stats, hp: newRun.stats.hp - mgDmg };
           const newCe = { ...ce, mp: ce.mp - 5 };
           setEnemy(newCe);
@@ -1116,37 +1518,83 @@ export default function App() {
       }
     }
 
-    // Process player debuffs
+    // Voluntad Humana: block new statuses
+    if (newRun.buffs.some(b => b.id === 'ironWill')) {
+      const blocked = newRun.buffs.filter(b => ['poison', 'curse', 'guilt', 'lckdrain', 'blind', 'slow', 'terror'].includes(b.id));
+      if (blocked.length > 0) turnLog.push('👤 Tu Voluntad Humana bloquea el estado.');
+      newRun.buffs = newRun.buffs.filter(b => b.id === 'ironWill' || !['poison', 'curse', 'guilt', 'lckdrain', 'blind', 'slow', 'terror'].includes(b.id));
+    }
+
+    // Process player debuffs and regen
     const newBuffs: StatusEffect[] = [];
     for (const b of newRun.buffs) {
       if (b.id === 'poison' && b.turns > 0) {
         newRun.stats = { ...newRun.stats, hp: newRun.stats.hp + (b.value || 0) };
         turnLog.push(`☠ Veneno: ${b.value} HP.`);
       }
+      if (b.stat === 'hp' && b.value && b.value > 0) {
+        newRun.stats = { ...newRun.stats, hp: Math.min(newRun.stats.maxHp, newRun.stats.hp + b.value) };
+        turnLog.push(`💚 ${b.name}: +${b.value} HP.`);
+      }
+      if (b.id === 'regen' && b.value) {
+        newRun.stats = { ...newRun.stats, hp: Math.min(newRun.stats.maxHp, newRun.stats.hp + b.value) };
+        turnLog.push(`💚 Regeneración: +${b.value} HP.`);
+      }
       if (b.turns > 1) newBuffs.push({ ...b, turns: b.turns - 1 });
     }
     newRun.buffs = newBuffs;
+
+    // Self-harm weapon per-turn drain
+    const selfWeapon = getWeapon();
+    if (selfWeapon?.effect === 'void') {
+      newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - 5) };
+      turnLog.push('🕳 El Vacío te drena 5 HP.');
+    }
+    if (selfWeapon?.effect === 'doublecast') {
+      newRun.stats = { ...newRun.stats, hp: Math.max(1, newRun.stats.hp - 2) };
+      turnLog.push('🩸 El grimorio te drena 2 HP.');
+    }
 
     for (const l of turnLog) addLog(l);
     setDefending(false);
     setEnemy(ce);
 
-    // Check player death
+    // Check player death and passive MAS specials
+    const cls = getCls();
     if (newRun.stats.hp <= 0) {
-      newRun.stats.hp = 0;
-      saveRun(newRun);
-      handleDeath(newRun);
+      const used = usedPassivesRef.current;
+      if (cls?.id === 'caballero' && newRun.stats.mas >= 100 && !used.includes('lastStand')) {
+        used.push('lastStand');
+        newRun.stats = { ...newRun.stats, hp: Math.max(1, Math.round(newRun.stats.maxHp * 0.2)) };
+        addLog('🛡 ¡Voluntad de Acero! Te levantas con el 20% de tu HP.');
+      } else if (cls?.id === 'paladin' && newRun.stats.mas >= 100 && newRun.stats.mp > 0 && !used.includes('resurrect')) {
+        used.push('resurrect');
+        newRun.stats = { ...newRun.stats, hp: newRun.stats.maxHp, mp: 0 };
+        addLog('✝️ ¡Resurrección Sagrada! Vuelves con todo tu HP y 0 MP.');
+      } else {
+        newRun.stats.hp = 0;
+        saveRun(newRun);
+        handleDeath(newRun);
+        return;
+      }
+    } else if (cls?.id === 'humano' && newRun.stats.mas >= 25 && newRun.stats.hp < newRun.stats.maxHp * 0.15 && !usedPassivesRef.current.includes('survive')) {
+      usedPassivesRef.current.push('survive');
+      newRun.buffs = [...newRun.buffs, { id: 'regen', name: 'REG', turns: 2, value: Math.round(newRun.stats.maxHp * 0.15) }];
+      addLog('👤 ¡Supervivencia! Regeneras 15% HP por turno durante 2 turnos.');
+    }
+
+    // Enemy could have died from thorns or reflect
+    if (ce.hp <= 0) {
+      handleEnemyDeath(newRun, ce);
       return;
     }
 
-    // Check last stand (Caballero MAS 100)
-    const cls = getCls();
-    if (newRun.stats.hp <= 0 && cls?.id === 'caballero' && newRun.stats.mas >= 100) {
-      newRun.stats.hp = 1;
-      addLog('🛡 ¡Bastión Inquebrantable! Sobrevives con 1 HP.');
-    }
-
     saveRun(newRun);
+    if (playerStunned) {
+      addLog('💫 Estás aturdido: pierdes tu turno.');
+      setTimeout(() => doEnemyTurn(ce, newRun), 700);
+      return;
+    }
     setTimeout(() => {
       setPlayerTurn(true);
       setCombatAction(null);
@@ -1294,6 +1742,29 @@ export default function App() {
       weapons: weaponFound && currentRun.weapons.length < 5
         ? [...currentRun.weapons, weaponFound] : currentRun.weapons,
     };
+
+    // Weapon on-kill effects
+    const killWeapon = getWeapon();
+    if (killWeapon?.effect === 'soulHarvest') {
+      updatedRun.stats = { ...updatedRun.stats, mp: Math.min(updatedRun.stats.maxMp, updatedRun.stats.mp + 5) };
+      addLog('🔮 Báculo Nigromante: +5 MP.');
+    }
+    if (killWeapon?.effect === 'divine') {
+      const heal = Math.round(updatedRun.stats.maxHp * 0.05);
+      updatedRun.stats = { ...updatedRun.stats, hp: Math.min(updatedRun.stats.maxHp, updatedRun.stats.hp + heal) };
+      addLog(`✨ Fragmento de Deidad: +${heal} HP.`);
+    }
+
+    // Boss reward: relic
+    if (eDef.isBoss) {
+      const relic = getRelicForFloor(currentRun.floor);
+      const withRelic = applyRelic(relic, updatedRun);
+      updatedRun.stats = withRelic.stats;
+      updatedRun.permStats = withRelic.permStats;
+      updatedRun.relics = withRelic.relics;
+      addLog(`🏺 Reliquia obtenida: ${relic.icon} ${relic.name} — ${relic.effectDesc}`);
+      discoverItem(relic.id);
+    }
 
     sfxLevelUp();
     setPostCombatData({
@@ -1636,6 +2107,20 @@ export default function App() {
                 saveProfile({ ...profile, settings: { ...profile.settings, narratorVol: v } });
               }} className="flex-1 accent-amber-600" />
           </div>
+          {profile.settings.narratorEnabled && (
+            <div className="mt-2 flex items-center gap-2">
+              <label className="label text-[9px] mr-1">Voz</label>
+              {(['female', 'male'] as const).map(g => (
+                <button key={g} onClick={() => {
+                  setNarratorVoice(g);
+                  saveProfile({ ...profile, settings: { ...profile.settings, narratorVoice: g } });
+                  speak('La torre te observa.');
+                }} className="btn-stone px-3 py-1 rounded-sm text-[10px] font-type" style={profile.settings.narratorVoice === g ? { background: 'linear-gradient(180deg,#5a3010,#3a1808)', borderColor: 'rgba(194,120,30,0.5)' } : {}}>
+                  {g === 'female' ? 'Femenina' : 'Masculina'}
+                </button>
+              ))}
+            </div>
+          )}
           {profile.settings.narratorEnabled && (
             <div className="mt-2">
               <label className="label text-[9px]">Velocidad de lectura</label>
@@ -2257,6 +2742,20 @@ export default function App() {
             </div>
           </>
         )}
+        {/* Relics */}
+        {run.relics && run.relics.length > 0 && (
+          <>
+            <div className="divider" />
+            <div>
+              <span className="label">🏺 Reliquias</span>
+              <div className="space-y-1 mt-2">
+                {run.relics.map(r => (
+                  <div key={r.id} className="text-xs font-type text-bone/60">{r.icon} <span className="font-bold text-bone/85">{r.name}</span> — {r.effectDesc}</div>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
         {/* Weapon */}
         {/* Arma se gestiona desde el menú inferior y el tab Equipar */}
       </div>
@@ -2396,21 +2895,8 @@ export default function App() {
 
           {restTab === 2 && (
             <div className="space-y-2 animate-fadeIn">
-              <span className="label">Pociones ({run.potions.length}/6)</span>
-              {run.potions.length === 0 ? (
-                <p className="text-white/30 text-center py-6">Mochila vacía.</p>
-              ) : run.potions.map((p, i) => (
-                <div key={i} className="p-3 rounded-xl bg-white/[.03] border border-white/[.08] flex justify-between items-center">
-                  <div>
-                    <p className="font-bold text-sm">{p.name}</p>
-                    <p className="text-xs text-green-400">{p.effectDesc}</p>
-                  </div>
-                  <button onClick={() => {
-                    const newPotions = [...run.potions]; newPotions.splice(i, 1);
-                    saveRun({ ...run, potions: newPotions });
-                  }} className="text-xs text-red-400/60 px-2">Descartar</button>
-                </div>
-              ))}
+              <p className="font-type text-[10px] text-bone/40 mb-2">Usa pociones, comida o bebidas sin gastar turno.</p>
+              {renderBackpack(false)}
             </div>
           )}
 
@@ -2745,6 +3231,11 @@ export default function App() {
                 </div>
               </div>
             )}
+            {postCombatData?.itemFound && !postCombatData.weaponFound && (
+              <div className="panel rounded-sm p-3 mb-3" style={{ borderLeftColor: 'rgba(34,120,34,0.4)', borderLeftWidth: 2 }}>
+                <p className="font-display font-bold text-sm text-green-300">✨ {postCombatData.itemFound}</p>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <button onClick={doRest} className="btn-stone py-3 rounded-sm font-display text-sm">Descansar</button>
@@ -2807,16 +3298,18 @@ export default function App() {
             {/* Action buttons */}
             <div style={{ background: 'linear-gradient(180deg,#14100c,#0c0906)' }}>
               {playerTurn ? (
-                <div className="grid grid-cols-5 gap-1 p-1.5">
+                <div className="grid grid-cols-6 gap-1 p-1.5">
                   {(() => {
                     const cAb = getClassAbility(run.className);
                     const atkInfo = CLASS_ATTACKS[run.className] || { name: 'Atacar', icon: '⚔️' };
+                    const hasSpecial = (cls?.specials || []).some(sp => run.stats.mas >= sp.mas);
                     return [
                       { k: 'classAb', icon: cAb?.icon || '🛡️', label: cAb?.name?.slice(0,7) || 'Clase', on: () => cAb ? doCombatAction('ability', { abilityId: cAb.id }) : doCombatAction('defend'), dis: false },
                       { k: 'skills', icon: '💢', label: 'Técnica', on: () => setActionModal('skills'), dis: run.skills.length === 0 },
                       { k: 'attack', icon: atkInfo.icon, label: atkInfo.name.slice(0,8), on: () => doCombatAction('attack'), dis: false },
                       { k: 'magic', icon: '🔮', label: 'Magia', on: () => setActionModal('magic'), dis: run.magics.length === 0 },
                       { k: 'items', icon: '🎒', label: 'Mochila', on: () => setActionModal('items'), dis: false },
+                      { k: 'special', icon: '🌟', label: 'Especial', on: () => setActionModal('special'), dis: !hasSpecial },
                     ];
                   })().map(b => (
                     <button key={b.k} onClick={(e) => { e.stopPropagation(); b.on(); }} disabled={b.dis}
@@ -2869,6 +3362,28 @@ export default function App() {
               <p className="text-xs text-bone/50 font-type mt-1">{ab.desc}</p>
             </button>
           )} />
+      )}
+      {actionModal === 'special' && (
+        <Modal open onClose={() => setActionModal(null)} title="🌟 Especiales de Clase">
+          <p className="text-[11px] font-type text-bone/40 mb-3">Se desbloquean con MAS. Los pasivos se activan solos en combate.</p>
+          {(cls?.specials || []).map(sp => {
+            const unlocked = run.stats.mas >= sp.mas;
+            const passive = PASSIVE_SPECIALS.includes(sp.effect);
+            return (
+              <button key={sp.effect} disabled={!unlocked || passive}
+                onClick={() => doCombatAction('special', { specialEffect: sp.effect })}
+                className={`w-full text-left panel rounded-sm p-3 mb-2 active:scale-[.98] ${!unlocked ? 'opacity-40' : ''}`}>
+                <div className="flex justify-between items-center">
+                  <span className="font-display font-bold text-sm">{sp.name}</span>
+                  <span className={`text-[10px] font-type ${unlocked ? 'text-amber-300' : 'text-bone/30'}`}>MAS {sp.mas}</span>
+                </div>
+                <p className="text-xs text-bone/50 font-type mt-1">{sp.desc}</p>
+                {passive && unlocked && <p className="text-[10px] font-type text-cyan-300 mt-1">Pasiva: se activa automáticamente.</p>}
+                {!unlocked && <p className="text-[10px] font-type text-red-300/60 mt-1">🔒 Bloqueado</p>}
+              </button>
+            );
+          })}
+        </Modal>
       )}
       {actionModal === 'items' && (
         <Modal open onClose={() => setActionModal(null)} title="🎒 Mochila">

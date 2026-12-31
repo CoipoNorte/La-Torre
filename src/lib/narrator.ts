@@ -11,34 +11,32 @@ export function setNarratorRate(r: number) { rate = r; }
 export function setNarratorVoice(v: 'male' | 'female') { voicePref = v; }
 export function setNarratorVoiceIdx(idx: number) { selectedVoiceIdx = idx; }
 
-export function getAvailableVoices(): { name: string; lang: string; idx: number }[] {
+function getVoicePool(): SpeechSynthesisVoice[] {
   if (typeof window === 'undefined' || !window.speechSynthesis) return [];
   const all = window.speechSynthesis.getVoices();
-  // Spanish voices only; if none, fallback to all
   const esVoices = all.filter(v => v.lang.startsWith('es'));
-  const pool = esVoices.length > 0 ? esVoices : all;
+  return esVoices.length > 0 ? esVoices : all;
+}
+
+export function getAvailableVoices(): { name: string; lang: string; idx: number }[] {
+  const pool = getVoicePool();
   return pool.map((v, i) => ({ name: v.name.replace(/Microsoft |Google /g, ''), lang: v.lang, idx: i }));
 }
 
 function getVoice(): SpeechSynthesisVoice | null {
-  if (!window.speechSynthesis) return null;
-  const allVoices = window.speechSynthesis.getVoices();
-  const filtered = allVoices.filter(v => v.lang.startsWith('es') || v.lang.startsWith('en'));
+  if (typeof window === 'undefined' || !window.speechSynthesis) return null;
+  const pool = getVoicePool();
+  if (pool.length === 0) return null;
 
-  // If specific voice selected
-  if (selectedVoiceIdx >= 0 && filtered[selectedVoiceIdx]) return filtered[selectedVoiceIdx];
+  // If a specific voice was selected from the same pool shown in settings
+  if (selectedVoiceIdx >= 0 && pool[selectedVoiceIdx]) return pool[selectedVoiceIdx];
 
   // Auto-select by gender preference
-  const esVoices = allVoices.filter(v => v.lang.startsWith('es'));
-  if (esVoices.length > 0) {
-    const genderHint = voicePref === 'female'
-      ? /female|femenin|mujer|monica|lucia|elena|paulina/i
-      : /male|masculin|hombre|jorge|carlos|diego|andres/i;
-    const matched = esVoices.find(v => genderHint.test(v.name));
-    if (matched) return matched;
-    return esVoices[0];
-  }
-  return allVoices[0] || null;
+  const genderHint = voicePref === 'female'
+    ? /female|femenin|mujer|monica|lucia|elena|paulina/i
+    : /male|masculin|hombre|jorge|carlos|diego|andres/i;
+  const matched = pool.find(v => genderHint.test(v.name));
+  return matched || pool[0];
 }
 
 export function speak(text: string) {
